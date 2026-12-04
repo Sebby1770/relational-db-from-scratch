@@ -19,7 +19,14 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test
+        run: cargo test --locked
+
+      - name: Render all scenes without a display
+        run: |
+          cargo build --release --locked
+          for scene in gallery cornell lattice; do
+            target/release/real-time-ray-tracer --render "$RUNNER_TEMP/$scene.png" --scene "$scene" --width 320 --height 240 --samples 8
+          done

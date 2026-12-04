@@ -1,118 +1,64 @@
-use std::env;
-use std::io::{self, Write};
+mod bvh;
+mod camera;
+mod cli;
+mod geometry;
+mod integrator;
+mod material;
+mod render;
+mod sampling;
+mod scene;
+mod viewer;
 
-use relational_db_from_scratch::Database;
+use camera::Camera;
+use render::Frame;
+use scene::Scene;
+use std::{error::Error, fs::File, io::BufWriter, path::Path, time::Instant};
 
-fn main() -> io::Result<()> {
-    let mut db = match env::args().nth(1) {
-        Some(path) => Database::open(path)
-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?,
-        None => Database::new(),
+fn main() -> Result<(), Box<dyn Error>> {
+    let Some(options) = cli::Options::parse(std::env::args_os().skip(1))? else {
+        println!("{}", cli::HELP);
+        return Ok(());
     };
-    let stdin = io::stdin();
-
-    println!("relational-db-from-scratch");
-    if let Some(directory) = db.data_directory() {
-        println!("Persistent storage: {}", directory.display());
-    } else {
-        println!("In-memory mode. Pass a data directory to enable WAL + snapshots.");
+    if options.output.is_none() && !options.benchmark {
+        return viewer::run(options);
     }
-    println!("Type SQL statements or .help for meta commands.");
-
-    loop {
-        print!("db> ");
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        let bytes = stdin.read_line(&mut input)?;
-
-        if bytes == 0 {
-            break;
-        }
-
-        let trimmed = input.trim();
-        if trimmed.eq_ignore_ascii_case(".quit") || trimmed.eq_ignore_ascii_case(".exit") {
-            break;
-        }
-
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if trimmed.eq_ignore_ascii_case(".checkpoint") {
-            match db.execute("CHECKPOINT;") {
-                Ok(result) => println!("{}", result.format_for_display()),
-                Err(error) => eprintln!("error: {error}"),
-            }
-            continue;
-        }
-
-        if let Some(output) = handle_meta_command(&mut db, trimmed) {
-            println!("{output}");
-            continue;
-        }
-
-        let started = std::time::Instant::now();
-        match db.execute(trimmed) {
-            Ok(result) => {
-                println!("{}", result.format_for_display());
-                let elapsed = started.elapsed();
-                if elapsed.as_millis() > 0 {
-                    eprintln!("({} ms)", elapsed.as_millis());
-                }
-            }
-            Err(error) => eprintln!("error: {error}"),
-        }
+    let scene = Scene::new(options.preset);
+    let camera = Camera::for_scene(options.preset);
+    let mut frame = Frame::new(options.width, options.height);
+    let started = Instant::now();
+    for _ in 0..options.samples {
+        frame.sample(&scene, camera, &options.settings);
     }
-
+    let elapsed = started.elapsed().as_secs_f64();
+    println!(
+        "{} | {} objects | {} x {} | {} samples | {:.2}s | {:.2} Mrays/s | {:.1} primitive tests/ray",
+        options.preset.name(),
+        scene.shapes.len(),
+        frame.width,
+        frame.height,
+        frame.samples,
+        elapsed,
+        frame.stats.rays as f64 / elapsed / 1e6,
+        frame.stats.primitive_tests as f64 / frame.stats.rays.max(1) as f64
+    );
+    if let Some(path) = options.output {
+        write_png(&frame, &path)?;
+        println!("Saved {}", path.display());
+    }
     Ok(())
 }
 
-fn describe_storage(db: &Database) -> String {
-    match db.data_directory() {
-        Some(path) => format!(
-            "storage directory: {}\nrun .checkpoint to flush database.snapshot and truncate wal.log",
-            path.display()
-        ),
-        None => "in-memory mode (no persistence directory configured)".into(),
+fn write_png(frame: &Frame, path: &Path) -> Result<(), Box<dyn Error>> {
+    let output = BufWriter::new(File::create(path)?);
+    let mut encoder = png::Encoder::new(output, frame.width as u32, frame.height as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    let mut rgb = Vec::with_capacity(frame.pixels.len() * 3);
+    for pixel in &frame.pixels {
+        rgb.extend_from_slice(&pixel.to_be_bytes()[1..]);
     }
-}
-
-fn handle_meta_command(db: &mut Database, input: &str) -> Option<String> {
-    let mut parts = input.split_whitespace();
-    let command = parts.next()?;
-
-    match command.to_ascii_lowercase().as_str() {
-        ".help" => Some(
-            [
-                "Meta commands:",
-                "  .tables            list tables",
-                "  .schema <table>    show table schema and indexes",
-                "  .storage           show persistence directory status",
-                "  .checkpoint        flush snapshot + truncate WAL",
-                "  .help              show this help",
-                "  .quit / .exit      leave the REPL",
-                "",
-                "Launch with a data directory to enable WAL logging and CHECKPOINT snapshots.",
-            ]
-            .join("\n"),
-        ),
-        ".storage" => Some(describe_storage(db)),
-        ".tables" => {
-            let tables = db.table_names();
-            if tables.is_empty() {
-                Some("(no tables)".into())
-            } else {
-                Some(tables.join("\n"))
-            }
-        }
-        ".schema" => {
-            let table = parts.next()?;
-            match db.describe_table(table) {
-                Ok(description) => Some(description),
-                Err(error) => Some(format!("error: {error}")),
-            }
-        }
-        _ => None,
-    }
+    writer.write_image_data(&rgb)?;
+    writer.finish()?;
+    Ok(())
 }

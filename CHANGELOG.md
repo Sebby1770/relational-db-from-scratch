@@ -1,6 +1,12 @@
 # Changelog
 
-All notable changes to **relational-db-from-scratch** are documented here.
+## 0.4.0
+
+Meridian is now a light transport lab with Monte Carlo path tracing, multiple importance sampling, GGX metals, refractive absorbing glass, thin-lens depth of field and BVH acceleration. The native panel includes three scenes, diagnostic views, measured ray statistics, surface picking and guided experiments. Headless rendering adds reproducible seeds and configurable resolution, samples, exposure and bounce limits.
+
+## 0.3.0
+
+The default Cargo application is now Meridian, a native real-time CPU ray tracer. It includes an orbit camera, animated sunlight, progressive sampling and headless PNG export. Earlier entries describe the original database project.
 
 ## [0.2.0] - 2026-07-04
 
