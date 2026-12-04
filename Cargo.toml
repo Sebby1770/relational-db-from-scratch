@@ -1,12 +1,13 @@
 [package]
 name = "real-time-ray-tracer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "An interactive CPU ray tracer written in Rust."
+description = "An interactive Monte Carlo light transport lab written in Rust."
 readme = "README.md"
 license = "MIT"
 
 [dependencies]
+font8x8 = "0.3"
 glam = "0.30"
 minifb = { version = "0.28", default-features = false, features = ["x11"] }
 png = "0.18"

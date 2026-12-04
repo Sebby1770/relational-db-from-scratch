@@ -1,231 +1,323 @@
-use crate::geometry::{EPSILON, Hit, Ray, Shape};
-use glam::{Vec2, Vec3, vec3};
+use crate::{
+    bvh::Bvh,
+    geometry::{Hit, Ray, Shape},
+    material::Material,
+    sampling::{Sampler, local_to_world},
+};
+use glam::{Vec3, vec3};
+use std::f32::consts::{PI, TAU};
 
-const RING_CENTER: Vec3 = vec3(-1.02, 1.92, -0.55);
-
-#[derive(Clone, Copy)]
-enum Finish {
-    Sandstone,
-    Clay,
-    Chrome,
-    Enamel,
-    Brass,
-    Tile,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preset {
+    Gallery,
+    Cornell,
+    Lattice,
 }
 
-impl Finish {
-    fn albedo(self, p: Vec3) -> Vec3 {
+impl Preset {
+    pub const ALL: [Self; 3] = [Self::Gallery, Self::Cornell, Self::Lattice];
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Sandstone => {
-                let layer = p.y * 96.0 + p.x * 2.7 + (p.z * 3.8).sin();
-                let grain = 0.96 + 0.025 * layer.sin() + 0.015 * (layer * 2.4).sin();
-                vec3(0.84, 0.69, 0.50) * grain
-            }
-            Self::Clay => vec3(0.70, 0.155, 0.046),
-            Self::Chrome => vec3(0.93, 0.965, 1.0),
-            Self::Enamel => vec3(0.025, 0.14, 0.135),
-            Self::Brass => vec3(0.93, 0.59, 0.22),
-            Self::Tile => {
-                let tile = Vec2::new(p.x, p.z) / 2.4;
-                let local = tile - tile.floor() - Vec2::splat(0.5);
-                let edge = 0.5 - local.abs().max_element();
-                let seam = (edge * 165.0).min(1.0);
-                let alternate = (tile.x.floor() + tile.y.floor()).rem_euclid(2.0);
-                vec3(0.62, 0.52, 0.40) * (0.93 + 0.07 * alternate) * (0.79 + 0.21 * seam)
-            }
+            Self::Gallery => "GLASS ATELIER",
+            Self::Cornell => "CORNELL CHAMBER",
+            Self::Lattice => "ORBITAL LATTICE",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "gallery" => Some(Self::Gallery),
+            "cornell" => Some(Self::Cornell),
+            "lattice" => Some(Self::Lattice),
+            _ => None,
         }
     }
 }
 
 pub struct Scene {
-    objects: [(Shape, Finish); 8],
-}
-
-impl Default for Scene {
-    fn default() -> Self {
-        use Finish::*;
-        use Shape::*;
-        Self {
-            objects: [
-                (
-                    Ring {
-                        center: RING_CENTER,
-                        inner: 1.07,
-                        outer: 1.67,
-                        half_depth: 0.32,
-                    },
-                    Clay,
-                ),
-                (
-                    Block {
-                        min: vec3(-2.50, 0.0, -1.20),
-                        max: vec3(0.45, 0.42, 0.02),
-                    },
-                    Sandstone,
-                ),
-                (
-                    Block {
-                        min: vec3(0.82, 0.0, -1.83),
-                        max: vec3(2.05, 1.60, -0.60),
-                    },
-                    Enamel,
-                ),
-                (
-                    Sphere {
-                        center: vec3(1.43, 2.16, -1.22),
-                        radius: 0.56,
-                    },
-                    Brass,
-                ),
-                (
-                    Block {
-                        min: vec3(0.15, 0.0, 0.34),
-                        max: vec3(2.10, 0.20, 2.02),
-                    },
-                    Sandstone,
-                ),
-                (
-                    Sphere {
-                        center: vec3(1.09, 1.0, 1.13),
-                        radius: 0.8,
-                    },
-                    Chrome,
-                ),
-                (
-                    Sphere {
-                        center: vec3(-1.48, 0.37, 1.28),
-                        radius: 0.37,
-                    },
-                    Enamel,
-                ),
-                (Ground, Tile),
-            ],
-        }
-    }
-}
-
-/// Sampling directions are shared by a pass. A resting view integrates the solar
-/// disk over several passes, while the first (interactive) pass uses its center.
-pub struct Lighting {
-    sun: Vec3,
-    shadow_direction: Vec3,
-    hemisphere: Vec3,
-}
-
-impl Lighting {
-    pub fn new(azimuth: f32, disk: Vec2) -> Self {
-        let sun = vec3(azimuth.cos(), 0.85, azimuth.sin()).normalize();
-        let tangent = Vec3::Y.cross(sun).normalize();
-        let bitangent = sun.cross(tangent);
-        let shadow_direction = (sun + 0.055 * (disk.x * tangent + disk.y * bitangent)).normalize();
-        Self {
-            sun,
-            shadow_direction,
-            hemisphere: disk.extend((1.0 - disk.length_squared()).max(0.0).sqrt()),
-        }
-    }
-
-    fn sky(&self, direction: Vec3) -> Vec3 {
-        let altitude = (2.3 * direction.y).clamp(0.0, 1.0).sqrt();
-        let sky = vec3(0.94, 0.86, 0.71).lerp(vec3(0.17, 0.44, 0.63), altitude);
-        let alignment = direction.dot(self.sun).max(0.0);
-        sky + vec3(1.0, 0.82, 0.53) * (0.24 * alignment.powi(12) + 8.0 * alignment.powi(1600))
-    }
+    pub preset: Preset,
+    pub shapes: Vec<Shape>,
+    pub materials: Vec<Material>,
+    bvh: Bvh,
+    light_id: usize,
 }
 
 impl Scene {
-    fn nearest(&self, ray: Ray, mut limit: f32) -> Option<(Hit, Finish)> {
-        let mut result = None;
-        for &(shape, finish) in &self.objects {
-            if let Some(hit) = shape.hit(ray, limit) {
-                limit = hit.distance;
-                result = Some((hit, finish));
+    pub fn new(preset: Preset) -> Self {
+        let mut shapes = Vec::new();
+        let mut materials = Vec::new();
+        let mut add = |shape, material| {
+            shapes.push(shape);
+            materials.push(material);
+        };
+        let ivory = Material::Diffuse(vec3(0.72, 0.69, 0.61));
+        let copper = Material::Metal {
+            color: vec3(0.95, 0.58, 0.31),
+            roughness: 0.2,
+        };
+        let silver = Material::Metal {
+            color: vec3(0.92, 0.95, 0.98),
+            roughness: 0.09,
+        };
+        let glass = Material::Glass {
+            ior: 1.5,
+            absorption: vec3(0.14, 0.018, 0.035),
+        };
+        match preset {
+            Preset::Gallery => {
+                add(Shape::Ground, Material::Tiles);
+                add(
+                    Shape::Ring {
+                        center: vec3(-1.05, 1.95, -0.7),
+                        inner: 1.05,
+                        outer: 1.62,
+                        half_depth: 0.28,
+                    },
+                    copper,
+                );
+                add(
+                    Shape::Block {
+                        min: vec3(-2.7, 0.0, -1.1),
+                        max: vec3(0.6, 0.33, -0.25),
+                    },
+                    ivory,
+                );
+                add(
+                    Shape::Block {
+                        min: vec3(0.2, 0.0, 0.15),
+                        max: vec3(2.25, 0.24, 2.1),
+                    },
+                    ivory,
+                );
+                add(
+                    Shape::Sphere {
+                        center: vec3(1.12, 1.14, 1.10),
+                        radius: 0.9,
+                    },
+                    glass,
+                );
+                add(
+                    Shape::Block {
+                        min: vec3(0.9, 0.0, -1.7),
+                        max: vec3(2.1, 1.5, -0.5),
+                    },
+                    Material::Diffuse(vec3(0.025, 0.21, 0.23)),
+                );
+                add(
+                    Shape::Sphere {
+                        center: vec3(1.5, 2.08, -1.1),
+                        radius: 0.58,
+                    },
+                    silver,
+                );
+                add(
+                    Shape::Sphere {
+                        center: vec3(-1.5, 0.42, 1.25),
+                        radius: 0.42,
+                    },
+                    Material::Diffuse(vec3(0.75, 0.06, 0.025)),
+                );
+                // A row of progressively rougher metals makes microfacet scattering visible.
+                for i in 0..7 {
+                    add(
+                        Shape::Sphere {
+                            center: vec3(-2.4 + i as f32 * 0.73, 0.18, 3.0),
+                            radius: 0.18,
+                        },
+                        Material::Metal {
+                            color: vec3(0.92, 0.71, 0.32),
+                            roughness: 0.06 + i as f32 * 0.12,
+                        },
+                    );
+                }
+            }
+            Preset::Cornell => {
+                add(Shape::Ground, ivory);
+                add(
+                    Shape::Block {
+                        min: vec3(-2.8, 0.0, -2.8),
+                        max: vec3(2.8, 5.0, -2.7),
+                    },
+                    ivory,
+                );
+                add(
+                    Shape::Block {
+                        min: vec3(-2.8, 0.0, -2.7),
+                        max: vec3(-2.7, 5.0, 2.7),
+                    },
+                    Material::Diffuse(vec3(0.68, 0.035, 0.025)),
+                );
+                add(
+                    Shape::Block {
+                        min: vec3(2.7, 0.0, -2.7),
+                        max: vec3(2.8, 5.0, 2.7),
+                    },
+                    Material::Diffuse(vec3(0.025, 0.5, 0.16)),
+                );
+                add(
+                    Shape::Block {
+                        min: vec3(-2.8, 4.95, -2.8),
+                        max: vec3(2.8, 5.05, 2.7),
+                    },
+                    ivory,
+                );
+                add(
+                    Shape::Block {
+                        min: vec3(-1.95, 0.0, -1.7),
+                        max: vec3(-0.35, 2.3, -0.15),
+                    },
+                    ivory,
+                );
+                add(
+                    Shape::Sphere {
+                        center: vec3(1.05, 0.95, 0.85),
+                        radius: 0.95,
+                    },
+                    glass,
+                );
+                add(
+                    Shape::Sphere {
+                        center: vec3(-1.15, 2.78, -0.92),
+                        radius: 0.48,
+                    },
+                    copper,
+                );
+            }
+            Preset::Lattice => {
+                add(Shape::Ground, Material::Tiles);
+                add(
+                    Shape::Sphere {
+                        center: vec3(0.0, 1.65, 0.0),
+                        radius: 0.95,
+                    },
+                    glass,
+                );
+                // Three spherical orbits of individual polished beads.
+                for orbit in 0..3 {
+                    for i in 0..96 {
+                        let angle = TAU * i as f32 / 96.0;
+                        let radius = 1.7 + orbit as f32 * 0.38;
+                        let (s, c) = angle.sin_cos();
+                        let p = match orbit {
+                            0 => vec3(radius * c, 1.65 + radius * s * 0.55, radius * s * 0.83),
+                            1 => vec3(
+                                radius * s * 0.75,
+                                1.65 + radius * c * 0.67,
+                                radius * c * 0.74,
+                            ),
+                            _ => vec3(
+                                radius * c * 0.80,
+                                1.65 + radius * s * 0.62,
+                                radius * c * 0.60,
+                            ),
+                        };
+                        let color = match orbit {
+                            0 => vec3(0.94, 0.54, 0.22),
+                            1 => vec3(0.20, 0.76, 0.89),
+                            _ => vec3(0.85, 0.25, 0.42),
+                        };
+                        add(
+                            Shape::Sphere {
+                                center: p,
+                                radius: 0.065,
+                            },
+                            Material::Metal {
+                                color,
+                                roughness: 0.16,
+                            },
+                        );
+                    }
+                }
+                for x in -5..=5 {
+                    for z in -5..=5 {
+                        if x * x + z * z < 10 {
+                            continue;
+                        }
+                        add(
+                            Shape::Sphere {
+                                center: vec3(x as f32 * 0.65, 0.12, z as f32 * 0.65),
+                                radius: 0.12,
+                            },
+                            silver,
+                        );
+                    }
+                }
             }
         }
-        result
+        let (center, radius, power) = if preset == Preset::Cornell {
+            (vec3(0.0, 4.35, -0.3), 0.52, vec3(20.0, 18.0, 15.0))
+        } else {
+            (vec3(-3.5, 6.0, 3.0), 1.2, vec3(16.0, 13.5, 10.0))
+        };
+        let light_id = shapes.len();
+        shapes.push(Shape::Sphere { center, radius });
+        materials.push(Material::Light(power));
+        let bvh = Bvh::new(&shapes);
+        Self {
+            preset,
+            shapes,
+            materials,
+            bvh,
+            light_id,
+        }
     }
 
-    fn blocked(&self, ray: Ray) -> bool {
-        self.objects
-            .iter()
-            .any(|(shape, _)| shape.hit(ray, f32::INFINITY).is_some())
-    }
-
-    pub fn trace(&self, ray: Ray, light: &Lighting, remaining_bounces: u8) -> Vec3 {
-        let Some((hit, finish)) = self.nearest(ray, f32::INFINITY) else {
-            return light.sky(ray.direction);
-        };
-        let point = ray.at(hit.distance);
-        let outward = point + hit.normal * (EPSILON * 3.0);
-        // Shallow concentric tool marks on the two flat clay faces.
-        let n = if matches!(finish, Finish::Clay) && hit.normal.z.abs() > 0.99 {
-            let radial = (point - RING_CENTER).truncate();
-            let slope = 0.21 * (radial.length() * 118.0).sin();
-            (hit.normal + slope * radial.normalize().extend(0.0)).normalize()
-        } else {
-            hit.normal
-        };
-        let albedo = finish.albedo(point);
-        let cosine = n.dot(light.shadow_direction).max(0.0);
-        let sunlit = cosine > 0.0
-            && !self.blocked(Ray {
-                origin: outward,
-                direction: light.shadow_direction,
-            });
-        let direct = if sunlit {
-            vec3(1.30, 1.14, 0.93) * cosine
-        } else {
-            Vec3::ZERO
-        };
-        let ambient = vec3(0.22, 0.24, 0.26) * (0.77 + 0.23 * n.y);
-        // Probe the nearby hemisphere for ambient occlusion. Distance weighting
-        // makes contact shadows fade continuously towards open surfaces.
-        let mut visibility = 1.0;
-        if light.hemisphere.z < 1.0 && hit.distance < 24.0 {
-            let normal = hit.normal;
-            let axis = if normal.y.abs() < 0.9 {
-                Vec3::Y
+    pub fn move_light(&mut self, angle: f32) {
+        if let Shape::Sphere { ref mut center, .. } = self.shapes[self.light_id] {
+            *center = if self.preset == Preset::Cornell {
+                vec3(angle.cos() * 1.5, 4.35, angle.sin() * 1.3)
             } else {
-                Vec3::Z
+                vec3(angle.cos() * 4.6, 6.0, angle.sin() * 4.6)
             };
-            let tangent = axis.cross(normal).normalize();
-            let direction = tangent * light.hemisphere.x
-                + normal.cross(tangent) * light.hemisphere.y
-                + normal * light.hemisphere.z;
-            if let Some((blocker, _)) = self.nearest(
-                Ray {
-                    origin: outward,
-                    direction,
-                },
-                1.8,
-            ) {
-                visibility -= 0.88 * (1.0 - blocker.distance / 1.8);
-            }
         }
-        let diffuse = albedo * (ambient * visibility + direct);
-
-        let color = match finish {
-            Finish::Chrome | Finish::Brass => {
-                let reflected = Ray {
-                    origin: outward,
-                    direction: ray.direction.reflect(n),
-                };
-                let incoming = if remaining_bounces > 0 {
-                    self.trace(reflected, light, remaining_bounces - 1)
-                } else {
-                    light.sky(reflected.direction)
-                };
-                let fresnel = (1.0 + ray.direction.dot(n)).clamp(0.0, 1.0).powi(5);
-                incoming * albedo.lerp(Vec3::ONE, fresnel) + 0.035 * diffuse
-            }
-            Finish::Enamel if sunlit => {
-                let halfway = (light.shadow_direction - ray.direction).normalize_or_zero();
-                diffuse + Vec3::splat(0.48 * n.dot(halfway).max(0.0).powi(70))
-            }
-            _ => diffuse,
-        };
-        // Fade the infinite floor into the horizon without washing out nearby objects.
-        let haze = 1.0 - (-0.025 * (hit.distance - 15.0).max(0.0)).exp();
-        color.lerp(vec3(0.94, 0.86, 0.71), haze)
+        self.bvh = Bvh::new(&self.shapes);
     }
+
+    pub fn hit(
+        &self,
+        ray: Ray,
+        limit: f32,
+        accelerated: bool,
+        tests: &mut u32,
+    ) -> Option<(usize, Hit)> {
+        self.bvh.hit(&self.shapes, ray, limit, accelerated, tests)
+    }
+
+    pub fn environment(&self, direction: Vec3) -> Vec3 {
+        if self.preset == Preset::Cornell {
+            return Vec3::ZERO;
+        }
+        let sky = vec3(0.10, 0.14, 0.23).lerp(vec3(0.28, 0.47, 0.67), direction.y.clamp(0.0, 1.0));
+        sky * 0.65
+    }
+
+    /// Uniform solid-angle sampling of the visible cone of the spherical emitter.
+    pub fn sample_light(&self, point: Vec3, rng: &mut Sampler) -> (Vec3, f32) {
+        let Shape::Sphere { center, radius } = self.shapes[self.light_id] else {
+            unreachable!()
+        };
+        let offset = center - point;
+        let distance_sq = offset.length_squared();
+        let one_minus_cos = cone_width(radius * radius / distance_sq);
+        let cosine = 1.0 - rng.next() * one_minus_cos;
+        let sine = (1.0 - cosine * cosine).max(0.0).sqrt();
+        let phi = TAU * rng.next();
+        let direction = local_to_world(
+            vec3(sine * phi.cos(), sine * phi.sin(), cosine),
+            offset.normalize(),
+        );
+        (direction, 1.0 / (2.0 * PI * one_minus_cos))
+    }
+
+    pub fn light_pdf(&self, point: Vec3) -> f32 {
+        let Shape::Sphere { center, radius } = self.shapes[self.light_id] else {
+            unreachable!()
+        };
+        1.0 / (2.0 * PI * cone_width(radius * radius / (center - point).length_squared()))
+    }
+}
+
+/// Stable form of 1 - sqrt(1 - r²/d²), avoiding cancellation for distant lights.
+fn cone_width(ratio: f32) -> f32 {
+    let ratio = ratio.clamp(1e-12, 1.0);
+    ratio / (1.0 + (1.0 - ratio).sqrt())
 }
